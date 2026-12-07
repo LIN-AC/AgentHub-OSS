@@ -1,0 +1,53 @@
+# ==============================
+# Build artifacts
+# ==============================
+/build/
+/out/
+/cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+
+# Compiled binaries and libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# ==============================
+# Local Agent data
+# ==============================
+/.qoder-credits/
+.workbuddy/memory/
+
+# ==============================
+# Local environment
+# ==============================
+.env
+.env.*
+!.env.example
+
+# Private keys
+*.pem
+*.key
+
+# ==============================
+# OS generated files
+# ==============================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and runtime traces
+/log/
+/logs/
+*.log
+*.log.*
