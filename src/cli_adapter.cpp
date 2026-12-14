@@ -5,6 +5,9 @@
 #include "agent_session.hpp"
 #include "codex_cli.hpp"
 #include "qoder_cli.hpp"
+#ifdef _WIN32
+#include "task_cli_runtime.hpp"
+#endif
 #include "workbuddy_cli.hpp"
 
 CliAdapter find_cli_adapter(std::string_view platform)
@@ -14,7 +17,7 @@ CliAdapter find_cli_adapter(std::string_view platform)
         std::string_view platform;
         CliAdapter invoke;
     };
-    static constexpr PlatformAdapter adapters[]{
+    constexpr PlatformAdapter adapters[]{
         {"codex", invoke_codex},
         {"qoder", invoke_qoder},
         {"workbuddy", invoke_workbuddy},
@@ -25,6 +28,19 @@ CliAdapter find_cli_adapter(std::string_view platform)
             return adapter.invoke;
     }
     return nullptr;
+}
+
+CliInvocation resolve_cli_invocation(std::string_view platform, std::string_view invoke_type)
+{
+#ifdef _WIN32
+    if (platform == "opencode" && (invoke_type == "cli" || invoke_type == "cli_runtime"))
+        return {nullptr, run_opencode_task_runtime};
+    if (platform == "codex" && invoke_type == "cli_runtime")
+        return {nullptr, run_codex_task_runtime};
+#endif
+    if (invoke_type == "cli")
+        return {find_cli_adapter(platform), nullptr};
+    return {};
 }
 
 std::filesystem::path cli_session_workspace(const AgentSession &session)

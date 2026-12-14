@@ -14,8 +14,6 @@ Task::Task(int task_id, std::optional<int> parent_task_id, TaskStatus task_statu
       input_json_(input_json), result_summary_(result_summary), error_summary_(error_summary),
       created_at_(created_at), updated_at_(updated_at), finished_at_(finished_at) {}
 
-Task::~Task() {}
-
 /**
  * @brief 测试输出用，正式项目删除或者用作测试输出
  *

@@ -29,6 +29,15 @@ enum class TaskCreateStatus
     FAILED
 };
 
+/** @brief 按 task_id 写回任务终态的结果，区分零行匹配、可重试故障与永久错误。 */
+enum class TaskUpdateStatus
+{
+    UPDATED,   // 写入成功
+    NOT_FOUND, // 零行匹配，任务行不存在，重试无意义
+    RETRYABLE, // 锁争用等暂时性故障，可退避重试
+    PERMANENT  // 约束、只读、损坏等永久错误，重试不会改变结果
+};
+
 enum class TaskSubmitStatus
 {
     ACCEPTED,
@@ -36,7 +45,24 @@ enum class TaskSubmitStatus
     AGENT_UNAVAILABLE,
     PARENT_NOT_FOUND,
     SESSION_MISMATCH,
+    SESSION_UNSUPPORTED,
+    IDEMPOTENCY_CONFLICT,
     UNAVAILABLE
+};
+
+enum class TaskExecutionSettlement
+{
+    SETTLED,
+    UNSETTLED,
+    UNKNOWN,
+    NO_EVIDENCE
+};
+
+/** @brief 当前代次的执行证据。适配器结果可用时才设置 adapter_succeeded。 */
+struct TaskExecutionSummary
+{
+    TaskExecutionSettlement settlement = TaskExecutionSettlement::NO_EVIDENCE;
+    std::optional<bool> adapter_succeeded;
 };
 
 /** @brief 查询任务时返回的持久化状态和摘要。 */
@@ -46,6 +72,12 @@ struct TaskSummary
     TaskStatus status;
     std::optional<std::string> result_summary;
     std::optional<std::string> error_summary;
+    /** @brief 结算提示，来自数据库的执行记录或进程内记录的结算失败。 */
+    std::optional<std::string> settlement_error;
+    /** @brief 主表当前记录的执行代次。004 迁移前的旧任务为空。 */
+    std::optional<std::int64_t> execution_id;
+    /** @brief 调用方显式请求时，提供同一次查询的执行证据。 */
+    std::optional<TaskExecutionSummary> execution;
 };
 
 class Task
@@ -61,7 +93,7 @@ public:
          const std::optional<std::chrono::system_clock::time_point> &finished_at);
     Task(const Task &other) = default;            // Copy constructor
     Task &operator=(const Task &other) = default; // Copy assignment operator
-    ~Task();                                      // Destructor
+    ~Task() = default;                            // Destructor
 
     const int get_task_id() const;
     std::optional<int> get_parent_task_id() const;

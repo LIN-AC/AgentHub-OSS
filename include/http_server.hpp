@@ -18,9 +18,11 @@ struct HttpResponse
 {
     int status;
     std::string body;
+    // 少数已通过接入校验的请求需要等待外部回执。接入线程只交接连接。
+    std::function<std::string()> deferred_body{};
 };
 
-/** @brief 仅在 IPv4 回环地址监听，逐个同步处理 HTTP 请求。监听失败时抛出 AgentHubError。 */
+/** @brief 在 IPv4 回环监听并串行处理请求，延后生成的响应由独立线程发送。 */
 void serve_http(std::uint16_t port, const std::function<HttpResponse(const HttpRequest &)> &handler);
 
 #endif

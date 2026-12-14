@@ -2,28 +2,50 @@
 
 #include "agent_hub_error.hpp"
 
-std::string invoke_task_cli(const Task &task, CliAdapter invoke, const std::string &model,
-                            const AgentSession *session)
+namespace
 {
-    // 各平台接收同一份任务内容，平台适配器只决定 CLI 参数。
+std::string task_prompt(const Task &task)
+{
     std::string prompt = "Task title\n" + task.get_title() + "\n\nInstructions\n" + task.get_instruction();
     if (!task.get_input_json().empty())
         prompt += "\n\nInput JSON\n" + task.get_input_json();
-    return invoke(prompt, model, session);
+    return prompt;
 }
 
-void execute_scheduled_task(ScheduledTask &work)
+void finish_task(Task &task, const std::string &result)
+{
+    task.set_result_summary(result);
+    const auto finished_at = std::chrono::system_clock::now();
+    task.set_error_summary(std::string{});
+    task.set_task_status(TaskStatus::FINISHED);
+    task.set_updated_at(finished_at);
+    task.set_finished_at(finished_at);
+}
+}
+
+void execute_task_cli(Task &task, CliAdapter invoke, const std::string &model, const AgentSession *session)
+{
+    finish_task(task, invoke(task_prompt(task), model, session));
+}
+
+void execute_scheduled_task(ScheduledTask &work,
+                            const std::function<std::string(const std::string &)> &runtime)
 {
     Task &task = work.task;
     try
     {
-        if (work.adapter == nullptr)
+        if (runtime)
+        {
+            finish_task(task, runtime(task_prompt(task)));
+            return;
+        }
+        const auto adapter = work.invocation.cli;
+        if (adapter == nullptr)
             throw AgentHubError("Assigned Agent does not use a supported CLI");
 
         const AgentSession *session = work.session ? &*work.session : nullptr;
-        task.set_result_summary(invoke_task_cli(task, work.adapter, work.agent.get_endpoint(), session));
-        task.set_error_summary(std::string{});
-        task.set_task_status(TaskStatus::FINISHED);
+        execute_task_cli(task, adapter, work.model, session);
+        return;
     }
     catch (const std::exception &error)
     {
@@ -36,13 +58,7 @@ void execute_scheduled_task(ScheduledTask &work)
         task.set_task_status(TaskStatus::FAILED);
     }
 
-    const auto now = std::chrono::system_clock::now();
-    task.set_updated_at(now);
-    if (task.get_task_status() == TaskStatus::FINISHED)
-        task.set_finished_at(now);
-    else
-    {
-        task.set_result_summary(std::nullopt);
-        task.set_finished_at(std::nullopt);
-    }
+    task.set_updated_at(std::chrono::system_clock::now());
+    task.set_result_summary(std::nullopt);
+    task.set_finished_at(std::nullopt);
 }

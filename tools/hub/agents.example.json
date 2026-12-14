@@ -1,0 +1,10 @@
+[
+  {
+    "agent_id": 1,
+    "name": "Quickstart",
+    "platform": "qoder",
+    "invoke_type": "cli",
+    "endpoint": "",
+    "enabled": true
+  }
+]

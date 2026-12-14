@@ -1,16 +1,17 @@
 #include "task_http_json.hpp"
 #include "agent_hub_tool.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <unordered_set>
+#include <utility>
 
 namespace
 {
 struct InvalidJson {};
 
-// 延续外层请求对象也计入 1000 层的输入限制。
-constexpr std::size_t max_input_json_depth = 999;
+constexpr std::size_t max_task_input_json_depth = 999;
 
 bool is_json_space(char value)
 {
@@ -109,6 +110,7 @@ public:
 
     char peek() const { return done() ? '\0' : input_[position_]; }
     bool done() const { return position_ == input_.size(); }
+    std::size_t position() const { return position_; }
 
     bool consume(char value)
     {
@@ -174,13 +176,23 @@ public:
         return value;
     }
 
-    std::string read_input_json()
+    std::string read_input_json(bool reject_duplicate_fields)
     {
         if (peek() != '{' && peek() != '[')
             throw InvalidJson{};
         std::string compact;
-        append_value(compact, 0);
+        append_value(compact, 0, max_task_input_json_depth, reject_duplicate_fields);
         return compact;
+    }
+
+    std::string_view read_raw_value()
+    {
+        skip_space();
+        const auto start = position_;
+        std::string ignored;
+        // 扫描信封时保留 params 的原文，深度留出批次的外层容器。
+        append_value(ignored, 0, max_task_input_json_depth + 4, false);
+        return input_.substr(start, position_ - start);
     }
 
 private:
@@ -265,20 +277,21 @@ private:
         return input_.substr(start, position_ - start);
     }
 
-    void append_string(std::string &compact)
+    std::string append_string(std::string &compact)
     {
         const auto start = position_;
-        read_string();
+        auto decoded = read_string();
         compact.append(input_.substr(start, position_ - start));
+        return decoded;
     }
 
-    void append_value(std::string &compact, std::size_t depth)
+    void append_value(std::string &compact, std::size_t depth, std::size_t max_depth, bool reject_duplicate_fields)
     {
         skip_space();
         const char first = peek();
         if (first == '{' || first == '[')
         {
-            if (depth >= max_input_json_depth)
+            if (depth >= max_depth)
                 throw InvalidJson{};
             const char closing = first == '{' ? '}' : ']';
             ++position_;
@@ -286,17 +299,20 @@ private:
             skip_space();
             if (!consume(closing))
             {
+                std::unordered_set<std::string> seen;
                 do
                 {
                     if (first == '{')
                     {
                         skip_space();
-                        append_string(compact);
+                        auto name = append_string(compact);
+                        if (reject_duplicate_fields && !seen.insert(std::move(name)).second)
+                            throw InvalidJson{};
                         skip_space();
                         require(':');
                         compact += ':';
                     }
-                    append_value(compact, depth + 1);
+                    append_value(compact, depth + 1, max_depth, reject_duplicate_fields);
                     skip_space();
                     if (!consume(','))
                         break;
@@ -320,6 +336,87 @@ private:
     }
 };
 
+template <typename ReadMember>
+void read_object(JsonReader &reader, const ReadMember &read_member)
+{
+    reader.skip_space();
+    reader.require('{');
+    reader.skip_space();
+    if (reader.consume('}'))
+        return;
+    do
+    {
+        reader.skip_space();
+        const auto name = reader.read_string();
+        reader.skip_space();
+        reader.require(':');
+        reader.skip_space();
+        read_member(name);
+        reader.skip_space();
+    } while (reader.consume(','));
+    reader.require('}');
+}
+
+template <typename ReadElement>
+void read_array(JsonReader &reader, const ReadElement &read_element)
+{
+    reader.require('[');
+    reader.skip_space();
+    if (reader.consume(']'))
+        return;
+    do
+    {
+        reader.skip_space();
+        read_element();
+        reader.skip_space();
+    } while (reader.consume(','));
+    reader.require(']');
+}
+
+Task read_task(JsonReader &reader, TaskBatchEntry *batch_entry = nullptr)
+{
+    Task task;
+    task.set_input_json("{}");
+    std::unordered_set<std::string> seen;
+    read_object(reader, [&](const std::string &name) {
+        if (!seen.insert(name).second)
+            throw InvalidJson{};
+        if (batch_entry && name == "key")
+            batch_entry->key = reader.read_string();
+        else if (batch_entry && name == "depends_on")
+            read_array(reader, [&] { batch_entry->depends_on.push_back(reader.read_string()); });
+        else if (name == "title")
+            task.set_title(reader.read_string());
+        else if (name == "instruction")
+            task.set_instruction(reader.read_string());
+        else if (name == "input_json")
+        {
+            if (!reader.consume_null())
+                task.set_input_json(reader.read_input_json(batch_entry != nullptr));
+        }
+        else if (name == "assigned_to" || name == "agent_session_id" || (!batch_entry && name == "parent_task_id"))
+        {
+            if (name != "assigned_to" && reader.consume_null())
+                return;
+            const auto id = reader.read_integer();
+            if (id < 0 || (id == 0 && name != "parent_task_id"))
+                throw InvalidJson{};
+            if (name == "agent_session_id")
+                task.set_agent_session_id(id);
+            else if (id > std::numeric_limits<int>::max())
+                throw InvalidJson{};
+            else if (name == "assigned_to")
+                task.set_assigned_to(static_cast<int>(id));
+            else
+                task.set_parent_task_id(static_cast<int>(id));
+        }
+        else
+            throw InvalidJson{};
+    });
+    if (!task.get_assigned_to() || !agent_hub_tool::has_text(task.get_title()) || !agent_hub_tool::has_text(task.get_instruction()))
+        throw InvalidJson{};
+    return task;
+}
 }
 
 std::optional<Task> parse_task_json(std::string_view body)
@@ -327,59 +424,108 @@ std::optional<Task> parse_task_json(std::string_view body)
     try
     {
         JsonReader reader(body);
+        auto task = read_task(reader);
         reader.skip_space();
-        reader.require('{');
+        if (!reader.done())
+            return std::nullopt;
+        return task;
+    }
+    catch (const InvalidJson &)
+    {
+        return std::nullopt;
+    }
+}
 
-        Task task;
-        task.set_input_json("{}");
+std::optional<DagRpcEnvelope> inspect_dag_rpc_envelope(std::string_view body)
+{
+    try
+    {
+        if (body.substr(0, 3) == "\xef\xbb\xbf")
+            body.remove_prefix(3);
+        JsonReader reader(body);
+        reader.skip_space();
+        if (reader.peek() != '{')
+            return std::nullopt;
+
+        DagRpcEnvelope result;
         std::unordered_set<std::string> seen;
-        do
-        {
-            reader.skip_space();
-            const auto name = reader.read_string();
-            if (!seen.insert(name).second)
-                return std::nullopt;
-            reader.skip_space();
-            reader.require(':');
-            reader.skip_space();
-
-            if (name == "title")
-                task.set_title(reader.read_string());
-            else if (name == "instruction")
-                task.set_instruction(reader.read_string());
-            else if (name == "input_json")
+        bool dag_method = false;
+        read_object(reader, [&](const std::string &name) {
+            const bool unique = seen.insert(name).second;
+            if (!unique)
+                result.duplicate_fields = true;
+            if (name == "method" && reader.peek() == '"')
             {
-                if (!reader.consume_null())
-                    task.set_input_json(reader.read_input_json());
+                if (reader.read_string() == "task.submitDag")
+                    dag_method = true;
+                return;
             }
-            else if (name == "assigned_to" || name == "agent_session_id" || name == "parent_task_id")
+            if (name == "jsonrpc" && reader.peek() == '"')
             {
-                if (name == "assigned_to" || !reader.consume_null())
+                result.version_valid = reader.read_string() == "2.0";
+                return;
+            }
+            const auto raw = reader.read_raw_value();
+            if (name == "id")
+                result.id = unique ? raw : std::string_view{};
+            else if (name == "params")
+                result.params = raw;
+        });
+        reader.skip_space();
+        if (!dag_method || !reader.done())
+            return std::nullopt;
+        return result;
+    }
+    catch (const InvalidJson &)
+    {
+        return std::nullopt;
+    }
+}
+
+std::optional<DagRpcParams> parse_dag_rpc_params(std::string_view params)
+{
+    try
+    {
+        JsonReader reader(params);
+        DagRpcParams result;
+        read_object(reader, [&](const std::string &name) {
+            if (name == "tasks" && result.raw_tasks.empty())
+            {
+                const auto start = reader.position();
+                read_array(reader, [&] {
+                    TaskBatchEntry entry;
+                    entry.task = read_task(reader, &entry);
+                    result.tasks.push_back(std::move(entry));
+                });
+                result.raw_tasks = params.substr(start, reader.position() - start);
+            }
+            else if (name == "idempotency_key" && !result.idempotency_key)
+            {
+                auto key = reader.read_string();
+                if (key.empty() || key.size() > 128 ||
+                    std::any_of(key.begin(), key.end(), [](unsigned char byte) { return byte > 0x7f; }))
+                    throw InvalidJson{};
+                result.idempotency_key = std::move(key);
+            }
+            else if (name == "idempotency_scope" && !result.probe_scope && !result.idempotency_scope)
+            {
+                result.probe_scope = reader.consume_null();
+                if (!result.probe_scope)
                 {
-                    const auto id = reader.read_integer();
-                    if (id < 0 || (id == 0 && name != "parent_task_id"))
-                        return std::nullopt;
-                    if (name == "agent_session_id")
-                        task.set_agent_session_id(id);
-                    else if (id > std::numeric_limits<int>::max())
-                        return std::nullopt;
-                    else if (name == "assigned_to")
-                        task.set_assigned_to(static_cast<int>(id));
-                    else
-                        task.set_parent_task_id(static_cast<int>(id));
+                    auto scope = reader.read_string();
+                    if (scope.empty() || scope.size() > 52)
+                        throw InvalidJson{};
+                    result.idempotency_scope = std::move(scope);
                 }
             }
             else
-            {
-                return std::nullopt;
-            }
-            reader.skip_space();
-        } while (reader.consume(','));
-        reader.require('}');
+                throw InvalidJson{};
+        });
         reader.skip_space();
-        if (!reader.done() || !task.get_assigned_to() || !agent_hub_tool::has_text(task.get_title()) || !agent_hub_tool::has_text(task.get_instruction()))
+        if (!reader.done() || result.tasks.empty() ||
+            ((result.probe_scope || result.idempotency_scope) && !result.idempotency_key))
             return std::nullopt;
-        return task;
+        return result;
     }
     catch (const InvalidJson &)
     {
@@ -420,4 +566,37 @@ std::string quote_json_string(std::string_view text)
     }
     quoted += '"';
     return quoted;
+}
+
+std::string_view task_status_name(TaskStatus status)
+{
+    switch (status)
+    {
+    case TaskStatus::PENDING: return "PENDING";
+    case TaskStatus::RUNNING: return "RUNNING";
+    case TaskStatus::FINISHED: return "FINISHED";
+    case TaskStatus::FAILED: return "FAILED";
+    }
+    return "UNKNOWN";
+}
+
+std::string replace_invalid_json_utf8(std::string_view text)
+{
+    std::string valid;
+    valid.reserve(text.size());
+    for (std::size_t position = 0; position < text.size();)
+    {
+        const auto count = utf8_length(text, position);
+        if (count != 0)
+        {
+            valid.append(text.substr(position, count));
+            position += count;
+        }
+        else
+        {
+            append_utf8(valid, 0xfffd);
+            ++position;
+        }
+    }
+    return valid;
 }

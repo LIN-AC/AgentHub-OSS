@@ -18,20 +18,21 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 #include "agent_hub_error.hpp"
 #include "agent_hub_tool.hpp"
+#include "thread_queue.hpp"
 
 namespace
 {
-constexpr std::size_t max_header_size = 16 * 1024;
-constexpr std::size_t max_body_size = 64 * 1024;
-constexpr auto read_timeout = std::chrono::seconds{5};
-constexpr auto send_timeout = std::chrono::milliseconds{5000};
 using Clock = std::chrono::steady_clock;
 
 #ifdef _WIN32
@@ -100,6 +101,7 @@ public:
 
     Socket(const Socket &) = delete;
     Socket &operator=(const Socket &) = delete;
+    Socket(Socket &&other) noexcept : value_(std::exchange(other.value_, invalid_socket)) {}
 
     SocketHandle get() const { return value_; }
 
@@ -175,7 +177,9 @@ bool send_all(SocketHandle client, std::string_view data);
 
 HttpRequest read_request(SocketHandle client)
 {
-    const auto deadline = Clock::now() + read_timeout;
+    constexpr std::size_t max_header_size = 16 * 1024;
+    constexpr std::size_t max_body_size = 64 * 1024;
+    const auto deadline = Clock::now() + std::chrono::seconds{5};
     std::string buffer;
     auto header_end = std::string::npos;
     while ((header_end = buffer.find("\r\n\r\n")) == std::string::npos)
@@ -283,6 +287,7 @@ const char *reason_phrase(int status)
     case 204: return "No Content";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
+    case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
@@ -294,6 +299,7 @@ const char *reason_phrase(int status)
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
     default: return "";
     }
 }
@@ -340,8 +346,91 @@ void write_response(SocketHandle client, const HttpResponse &response, bool head
         send_all(client, response.body);
 }
 
-void serve_connection(SocketHandle client, const std::function<HttpResponse(const HttpRequest &)> &handler)
+class DeferredResponses
 {
+public:
+    ~DeferredResponses()
+    {
+        pending_.close();
+        if (responder_.joinable())
+            responder_.join();
+    }
+
+    // 只有 HTTP 接入线程投递。单个响应线程保留追加请求的先后顺序。
+    bool enqueue(const std::shared_ptr<Socket> &client, HttpResponse response, bool head_request)
+    {
+        constexpr std::size_t max_outstanding = 32;
+        if (outstanding_ >= max_outstanding)
+            return false;
+
+        try
+        {
+            if (!responder_.joinable())
+                responder_ = std::thread(&DeferredResponses::run, this);
+        }
+        catch (...)
+        {
+            return false;
+        }
+
+        ++outstanding_;
+        try
+        {
+            if (pending_.push({client, std::move(response), head_request}))
+                return true;
+        }
+        catch (...)
+        {
+            // 未进入队列，尚未调用生成原生回执的操作。
+        }
+        --outstanding_;
+        return false;
+    }
+
+private:
+    struct PendingResponse
+    {
+        std::shared_ptr<Socket> client;
+        HttpResponse response;
+        bool head_request;
+    };
+
+    void run()
+    {
+        while (auto pending = pending_.pop())
+        {
+            auto &response = pending->response;
+            try
+            {
+                try
+                {
+                    response.body = response.deferred_body();
+                }
+                catch (...)
+                {
+                    response = {500, R"({"error":"Internal server error"})"};
+                }
+                write_response(pending->client->get(), response, pending->head_request);
+            }
+            catch (...)
+            {
+                std::cerr << "Cannot send deferred HTTP response\n";
+            }
+            pending.reset();
+            --outstanding_;
+        }
+    }
+
+    ThreadQueue<PendingResponse> pending_;
+    std::atomic<std::size_t> outstanding_{0};
+    std::thread responder_;
+};
+
+void serve_connection(Socket &connection, const std::function<HttpResponse(const HttpRequest &)> &handler,
+                      DeferredResponses &deferred)
+{
+    const auto client = connection.get();
+    constexpr auto send_timeout = std::chrono::milliseconds{5000};
     if (!set_socket_timeout(client, SO_SNDTIMEO, send_timeout))
         return;
 
@@ -365,6 +454,23 @@ void serve_connection(SocketHandle client, const std::function<HttpResponse(cons
     catch (...)
     {
         response = {500, "{\"error\":\"Internal server error\"}"};
+    }
+    if (response.deferred_body)
+    {
+        std::shared_ptr<Socket> owner;
+        try
+        {
+            owner = std::make_shared<Socket>(std::move(connection));
+            if (deferred.enqueue(owner, std::move(response), head_request))
+                return;
+        }
+        catch (...)
+        {
+            // 未移交连接时，接入线程仍能返回明确的未执行错误。
+        }
+        write_response(owner ? owner->get() : client, {503, R"({"error":"Deferred response unavailable"})"},
+                       head_request);
+        return;
     }
     write_response(client, response, head_request);
 }
@@ -400,14 +506,16 @@ void serve_http(std::uint16_t port, const std::function<HttpResponse(const HttpR
         throw AgentHubError("Cannot bind HTTP listener to loopback", last_socket_error());
     if (listen(listener.get(), SOMAXCONN) == socket_failure)
         throw AgentHubError("Cannot listen for HTTP requests", last_socket_error());
+    // 退出时先收尾延后回执，再销毁监听与 Winsock。调用方的 Coordinator 仍然存活。
+    DeferredResponses deferred;
     std::cout << "HTTP listening on http://127.0.0.1:" << port << '\n' << std::flush;
 
     for (;;)
     {
 #ifdef _WIN32
-        const Socket client(accept(listener.get(), nullptr, nullptr));
+        Socket client(accept(listener.get(), nullptr, nullptr));
 #else
-        const Socket client(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
+        Socket client(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
 #endif
         if (client.get() == invalid_socket)
         {
@@ -421,6 +529,6 @@ void serve_http(std::uint16_t port, const std::function<HttpResponse(const HttpR
 #endif
             throw AgentHubError("Cannot accept HTTP connection", error);
         }
-        serve_connection(client.get(), handler);
+        serve_connection(client, handler, deferred);
     }
 }

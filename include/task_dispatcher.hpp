@@ -2,20 +2,21 @@
 #define TASK_DISPATCHER_HPP
 
 #include <optional>
+#include <unordered_map>
 
-#include "agent_repository.hpp"
+#include "agent.hpp"
 #include "agent_session_repository.hpp"
 #include "task_repository.hpp"
 
 /**
- * @brief 单线程分发 TaskRepository 提供的队列。从只读仓库加载 Agent，调用失败记录由分发层的 Agent 对象维护。
+ * @brief 单线程分发 TaskRepository 提供的队列。持有 V1 启动时加载的只读 Agent 配置。
  *        每轮处理开始时已有的任务，失败任务移到队尾。平台进程成功退出后写 FINISHED。
  *        绑定会话的任务，同样等待本次调用和写回结束后才处理下一项。
  */
 class TaskDispatcher
 {
 public:
-    TaskDispatcher(Sqlite &sqlite, const AgentRepository &agents, TaskRepository &tasks);
+    TaskDispatcher(Sqlite &sqlite, std::unordered_map<int, Agent> agents, TaskRepository &tasks);
 
     /** @brief 队列中的任务全部完成时返回 true，存在未完成任务或写回错误时返回 false。 */
     bool dispatch_pending();
@@ -27,7 +28,7 @@ private:
 
     Sqlite &sqlite_;
     TaskRepository &task_repository_;
-    std::unordered_map<int, Agent> agents_;
+    const std::unordered_map<int, Agent> agents_;
     std::optional<AgentSessionRepository> session_repository_;
 };
 

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -246,13 +247,24 @@ std::string run_cli_process(const std::filesystem::path &executable,
         throw AgentHubError("Cannot resolve " + program, path_error.value());
     const std::string resolved_executable = absolute_executable.native();
 
-    // fork 前准备全部字符串和 argv 存储，子进程不再分配内存。
+    // fork 前准备 argv 和 envp，子进程不再分配内存。
     std::vector<char *> argv;
     argv.reserve(arguments.size() + 2);
     argv.push_back(const_cast<char *>(resolved_executable.c_str()));
     for (const auto &argument : arguments)
         argv.push_back(const_cast<char *>(argument.c_str()));
     argv.push_back(nullptr);
+
+    // Hub 的认证配置只在父进程使用，平台 CLI 继承其余环境变量。
+    std::vector<char *> envp;
+    for (char **entry = ::environ; entry != nullptr && *entry != nullptr; ++entry)
+    {
+        const std::string_view variable(*entry);
+        const auto name = variable.substr(0, variable.find('='));
+        if (name != "AGENT_HUB_TOKEN" && name != "AGENT_HUB_CALLER_CONFIG")
+            envp.push_back(*entry);
+    }
+    envp.push_back(nullptr);
 
     // 用独立的临时文件重定向输入、答复和诊断，等待子进程时无需同时读取管道。
     auto input_file = open_temporary_file();
@@ -299,8 +311,8 @@ std::string run_cli_process(const std::filesystem::path &executable,
         input_file.reset();
         output.reset();
         diagnostics.reset();
-        // error_write 保持打开以报告 execv 错误，并在成功执行时由 CLOEXEC 关闭。
-        ::execv(resolved_executable.c_str(), argv.data());
+        // error_write 保持打开以报告 execve 错误，并在成功执行时由 CLOEXEC 关闭。
+        ::execve(resolved_executable.c_str(), argv.data(), envp.data());
         report_child_error(error_write.get(), errno);
     }
 

@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "agent_hub_error.hpp"
@@ -27,6 +28,48 @@ struct DeleteAttributeListOnExit
         DeleteProcThreadAttributeList(static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(list));
     }
 };
+
+bool is_hub_credential(std::wstring_view name)
+{
+    constexpr std::wstring_view credential_names[]{L"AGENT_HUB_TOKEN", L"AGENT_HUB_CALLER_CONFIG"};
+    for (const auto credential : credential_names)
+    {
+        if (name.size() != credential.size())
+            continue;
+        const auto length = static_cast<int>(name.size());
+        const int comparison = CompareStringOrdinal(name.data(), length, credential.data(), length, TRUE);
+        if (comparison == 0)
+            throw AgentHubError("Cannot compare CLI environment variable name", GetLastError());
+        if (comparison == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
+std::vector<wchar_t> cli_environment()
+{
+    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> snapshot(
+        GetEnvironmentStringsW(), FreeEnvironmentStringsW);
+    if (!snapshot)
+        throw AgentHubError("Cannot read CLI environment");
+
+    std::vector<wchar_t> environment;
+    for (auto *entry = snapshot.get(); *entry != L'\0';)
+    {
+        const std::wstring_view variable(entry);
+        entry += variable.size() + 1;
+        // 以等号开头的驱动器条目（如 =C:）和其余环境变量原样继承。
+        if (!is_hub_credential(variable.substr(0, variable.find(L'='))))
+        {
+            environment.insert(environment.end(), variable.begin(), variable.end());
+            environment.push_back(L'\0');
+        }
+    }
+    if (environment.empty())
+        environment.push_back(L'\0');
+    environment.push_back(L'\0');
+    return environment;
+}
 
 std::wstring quote_argument(const std::wstring &argument)
 {
@@ -179,11 +222,13 @@ std::string run_cli_process(const std::filesystem::path &executable,
     startup.StartupInfo.hStdError = diagnostics.get();
     startup.lpAttributeList = attributes;
 
+    auto environment = cli_environment();
     // 单独提供已经定位的可执行文件路径，避免系统重新搜索程序。
     const wchar_t *child_directory = working_directory.empty() ? nullptr : working_directory.c_str();
     PROCESS_INFORMATION process_info{};
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, child_directory,
+                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                        environment.data(), child_directory,
                         &startup.StartupInfo, &process_info))
         throw AgentHubError("Cannot start " + program, GetLastError());
 

@@ -13,6 +13,7 @@ class AgentHubError : public std::runtime_error
 {
 public:
     explicit AgentHubError(const std::string &message);
+    AgentHubError(const std::string &operation, const AgentHubError &cause);
     AgentHubError(const std::string &operation, std::int64_t code, const std::string &detail = {});
 
     std::optional<std::int64_t> code() const noexcept;
